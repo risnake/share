@@ -1,0 +1,16 @@
+{
+  "name": "download",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "deploy": "DOWNLOAD_TOKEN=$(security find-generic-password -s download-share -w) cf deploy --secrets-file secrets.env",
+    "typecheck": "cf workers types && tsc"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "beta",
+    "cf": "^1.0.0-beta.28",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0"
+  }
+}
