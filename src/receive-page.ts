@@ -55,6 +55,7 @@ async function send(file){
   const st=li.querySelector(".st"),bar=li.querySelector(".bar i");
   const show=n=>{const p=file.size?Math.min(100,Math.round(n/file.size*100)):100;bar.style.width=p+"%";st.textContent=p+"% of "+human(file.size)};
   const q="?name="+encodeURIComponent(file.name);const type=file.type||"application/octet-stream";
+  fetch("/r/"+encodeURIComponent(ID)+"/announce"+q+"&size="+file.size,{method:"POST"}).catch(()=>{});
   try{
     if(file.size<=SINGLE_MAX){await xhr("PUT",base+q,file,show,type)}
     else{

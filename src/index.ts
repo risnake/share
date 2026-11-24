@@ -23,7 +23,8 @@ const randomId = () =>
 		.replaceAll("/", "_");
 
 // Inboxes (`share receive`): marker object at `inbox/<id>`; files sent to it get keys `<id>.<rand>/<name>`
-// ("." is outside the base64url alphabet, so the prefix is unambiguous).
+// ("." is outside the base64url alphabet, so the prefix is unambiguous). The page announces each send at
+// `inbox/<id>/incoming/<rand>` so the CLI can show it before the upload finishes.
 const INBOX = "inbox/";
 const isInboxMarker = (key: string) => key.startsWith(INBOX);
 
@@ -128,8 +129,20 @@ async function api(req: Request, url: URL): Promise<Response> {
 			return json({ id, url: `${url.origin}/r/${id}`, expires: new Date(expires).toISOString() });
 		}
 		case "DELETE /api/inbox": {
-			await env.BUCKET.delete(INBOX + (url.searchParams.get("id") ?? ""));
+			const id = url.searchParams.get("id") ?? "";
+			const pending = await env.BUCKET.list({ prefix: `${INBOX}${id}/` });
+			await env.BUCKET.delete([INBOX + id, ...pending.objects.map((o) => o.key)]);
 			return json({ ok: true });
+		}
+		// Sends announced since the last call (consumed on read).
+		case "POST /api/inbox/incoming": {
+			const page = await env.BUCKET.list({
+				prefix: `${INBOX}${url.searchParams.get("id") ?? ""}/incoming/`,
+				include: ["customMetadata"],
+			});
+			const objs = page.objects.sort((a, b) => a.uploaded.getTime() - b.uploaded.getTime());
+			if (objs.length) await env.BUCKET.delete(objs.map((o) => o.key));
+			return json(objs.map((o) => ({ name: o.customMetadata?.name ?? "", size: Number(o.customMetadata?.size) || 0 })));
 		}
 		case "GET /api/files": {
 			const prefix = url.searchParams.get("prefix") ?? undefined;
@@ -194,10 +207,10 @@ async function download(req: Request, url: URL, ctx: ExecutionContext): Promise<
 
 /** Public side of an inbox: GET /r/<id> serves the upload page, /r/<id>/upload* accepts files. */
 async function receive(req: Request, url: URL): Promise<Response> {
-	const m = /^\/r\/([\w-]+)(?:(\/upload)(\/part|\/complete|\/abort)?)?$/.exec(url.pathname);
+	const m = /^\/r\/([\w-]+)(?:(\/upload|\/announce)(\/part|\/complete|\/abort)?)?$/.exec(url.pathname);
 	if (!m) return new Response("Not found", { status: 404 });
-	const [, id, isUpload, sub = ""] = m;
-	const isPage = !isUpload;
+	const [, id, action, sub = ""] = m;
+	const isPage = !action;
 	const marker = await openInbox(id);
 	const html = (body: string, status = 200) =>
 		new Response(body, { status, headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-store" } });
@@ -207,6 +220,14 @@ async function receive(req: Request, url: URL): Promise<Response> {
 		return marker ? html(receivePage(id, expiresAt(marker))) : html(closedPage("This link has expired or been closed."), 410);
 	}
 	if (!marker) return err(410, "link expired or closed");
+	if (action === "/announce") {
+		if (req.method !== "POST" || sub) return err(404, "not found");
+		const name = (url.searchParams.get("name") ?? "").slice(0, 200);
+		const size = String(Number(url.searchParams.get("size")) || 0);
+		const customMetadata = { expires: String(expiresAt(marker)), name, size };
+		await env.BUCKET.put(`${INBOX}${id}/incoming/${randomId()}`, "", { customMetadata });
+		return json({ ok: true });
+	}
 	return uploads(req, url, sub, { id, expires: expiresAt(marker) });
 }
 

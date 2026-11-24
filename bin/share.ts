@@ -122,7 +122,11 @@ async function receive(args: string[]) {
 	const seen = new Set<string>();
 	const prefix = encodeURIComponent(`${inbox.id}.`);
 	while (Date.now() < Date.parse(inbox.expires)) {
-		const files = await call<FileInfo[]>("GET", `/api/files?prefix=${prefix}`).catch(() => [] as FileInfo[]);
+		const [incoming, files] = await Promise.all([
+			call<{ name: string; size: number }[]>("POST", `/api/inbox/incoming?id=${inbox.id}`).catch(() => []),
+			call<FileInfo[]>("GET", `/api/files?prefix=${prefix}`).catch(() => [] as FileInfo[]),
+		]);
+		for (const f of incoming) console.error(`incoming ${f.name} (${human(f.size)})`);
 		for (const f of files.filter((f) => !seen.has(f.key))) {
 			seen.add(f.key);
 			const res = await fetch(f.url);
