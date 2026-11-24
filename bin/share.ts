@@ -14,10 +14,16 @@ const die = (msg: string): never => {
 	process.exit(1);
 };
 
+const mac = process.platform === "darwin";
+
 function token() {
 	if (process.env.SHARE_TOKEN) return process.env.SHARE_TOKEN;
-	const r = Bun.spawnSync(["security", "find-generic-password", "-s", "download-share", "-w"]);
-	return r.success ? r.stdout.toString().trim() : die("no token (keychain item 'download-share' or $SHARE_TOKEN)");
+	const cmd = mac
+		? ["security", "find-generic-password", "-s", "download-share", "-w"]
+		: ["secret-tool", "lookup", "service", "download-share"];
+	const r = Bun.which(cmd[0]) ? Bun.spawnSync(cmd) : undefined;
+	const t = r?.success ? r.stdout.toString().trim() : "";
+	return t || die(`no token (${mac ? "keychain" : "secret-service"} item 'download-share' or $SHARE_TOKEN)`);
 }
 const auth = { authorization: `Bearer ${token()}` };
 
@@ -115,8 +121,9 @@ switch (cmd) {
 		const f = await upload(file, name, ttl, plan);
 		console.log(f.url);
 		if (process.stdout.isTTY) {
-			Bun.spawnSync(["pbcopy"], { stdin: new Blob([f.url]) });
-			console.error(`${human(f.size)}, expires ${new Date(f.expires).toLocaleTimeString()} (copied)`);
+			const clip = (mac ? [["pbcopy"]] : [["wl-copy"], ["xclip", "-selection", "clipboard"]]).find((c) => Bun.which(c[0]));
+			const copied = clip && Bun.spawnSync(clip, { stdin: new Blob([f.url]) }).success;
+			console.error(`${human(f.size)}, expires ${new Date(f.expires).toLocaleTimeString()}${copied ? " (copied)" : ""}`);
 		}
 	}
 }
