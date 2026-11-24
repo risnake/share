@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "cf dev",
-    "deploy": "DOWNLOAD_TOKEN=$(security find-generic-password -s download-share -w) cf deploy --secrets-file secrets.env",
+    "deploy": "bin/deploy.sh",
     "typecheck": "cf workers types && tsc"
   },
   "devDependencies": {
