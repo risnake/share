@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { closedPage, receivePage } from "./receive-page.ts";
 
 const DEFAULT_TTL = 3600; // seconds
 const MAX_TTL = 7 * 24 * 3600;
@@ -16,10 +17,24 @@ function authorized(req: Request) {
 const expiresAt = (o: R2Object) => Number(o.customMetadata?.expires ?? 0);
 const isExpired = (o: R2Object) => expiresAt(o) <= Date.now();
 
-function newKey(name: string) {
-	const id = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(9))))
+const randomId = () =>
+	btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(9))))
 		.replaceAll("+", "-")
 		.replaceAll("/", "_");
+
+// Inboxes (`share receive`): marker object at `inbox/<id>`; files sent to it get keys `<id>.<rand>/<name>`
+// ("." is outside the base64url alphabet, so the prefix is unambiguous).
+const INBOX = "inbox/";
+const isInboxMarker = (key: string) => key.startsWith(INBOX);
+
+async function openInbox(id: string) {
+	if (!/^[\w-]{12}$/.test(id)) return null;
+	const o = await env.BUCKET.head(INBOX + id);
+	return o && !isExpired(o) ? o : null;
+}
+
+function newKey(name: string, prefix = "") {
+	const id = prefix + randomId();
 	const safe = name.replace(/[\/\\\x00-\x1f]/g, "_").slice(0, 200) || "file";
 	return `${id}/${safe}`;
 }
@@ -29,12 +44,14 @@ function publicUrl(req: Request, key: string) {
 	return `${new URL(req.url).origin}/${id}/${encodeURIComponent(name)}`;
 }
 
-/** Metadata for a new upload, from query params. */
-function uploadOptions(req: Request, url: URL) {
+const clampTtl = (v: string | null) => Math.min(Math.max(Number(v) || DEFAULT_TTL, 60), MAX_TTL);
+
+/** Metadata for a new upload, from query params. `inbox` sets the key prefix and expiry for received files. */
+function uploadOptions(req: Request, url: URL, inbox?: { id: string; expires: number }) {
 	const name = url.searchParams.get("name");
 	if (!name) return null;
-	const ttl = Math.min(Math.max(Number(url.searchParams.get("ttl")) || DEFAULT_TTL, 60), MAX_TTL);
-	const key = newKey(name);
+	const expires = inbox ? inbox.expires + 3600_000 : Date.now() + clampTtl(url.searchParams.get("ttl")) * 1000;
+	const key = newKey(name, inbox ? `${inbox.id}.` : "");
 	const fileName = key.split("/")[1];
 	const disposition = url.searchParams.get("inline") ? "inline" : "attachment";
 	return {
@@ -44,7 +61,7 @@ function uploadOptions(req: Request, url: URL) {
 				contentType: req.headers.get("x-content-type") || "application/octet-stream",
 				contentDisposition: `${disposition}; filename*=UTF-8''${encodeURIComponent(fileName)}`,
 			},
-			customMetadata: { expires: String(Date.now() + ttl * 1000) },
+			customMetadata: { expires: String(expires) },
 		},
 	};
 }
@@ -56,48 +73,72 @@ const describe = (req: Request, o: R2Object) => ({
 	expires: new Date(expiresAt(o)).toISOString(),
 });
 
-async function api(req: Request, url: URL): Promise<Response> {
-	if (!authorized(req)) return err(401, "unauthorized");
-	const route = `${req.method} ${url.pathname}`;
+/** Upload routes, shared by the owner API (/api/upload*) and inbox pages (/r/<id>/upload*). `sub` is the path after "upload". */
+async function uploads(req: Request, url: URL, sub: string, inbox?: { id: string; expires: number }) {
 	const key = url.searchParams.get("key") ?? "";
 	const uploadId = url.searchParams.get("uploadId") ?? "";
+	if (sub && inbox && !key.startsWith(`${inbox.id}.`)) return err(403, "forbidden");
 
-	switch (route) {
+	switch (`${req.method} ${sub}`) {
 		// Single-request upload (small files).
-		case "PUT /api/upload": {
-			const u = uploadOptions(req, url);
+		case "PUT ": {
+			const u = uploadOptions(req, url, inbox);
 			if (!u) return err(400, "missing name");
 			const obj = await env.BUCKET.put(u.key, req.body, u.options);
 			return json(describe(req, obj));
 		}
 		// Multipart upload: start -> parts (parallel) -> complete.
-		case "POST /api/upload": {
-			const u = uploadOptions(req, url);
+		case "POST ": {
+			const u = uploadOptions(req, url, inbox);
 			if (!u) return err(400, "missing name");
 			const mpu = await env.BUCKET.createMultipartUpload(u.key, u.options);
 			return json({ key: mpu.key, uploadId: mpu.uploadId });
 		}
-		case "PUT /api/upload/part": {
+		case "PUT /part": {
 			const n = Number(url.searchParams.get("n"));
 			if (!req.body) return err(400, "empty part");
 			const part = await env.BUCKET.resumeMultipartUpload(key, uploadId).uploadPart(n, req.body);
 			return json(part);
 		}
-		case "POST /api/upload/complete": {
+		case "POST /complete": {
 			const { parts } = await req.json<{ parts: R2UploadedPart[] }>();
 			const obj = await env.BUCKET.resumeMultipartUpload(key, uploadId).complete(parts);
 			return json(describe(req, obj));
 		}
-		case "POST /api/upload/abort": {
+		case "POST /abort": {
 			await env.BUCKET.resumeMultipartUpload(key, uploadId).abort();
 			return json({ ok: true });
 		}
+		default:
+			return err(404, "not found");
+	}
+}
+
+async function api(req: Request, url: URL): Promise<Response> {
+	if (!authorized(req)) return err(401, "unauthorized");
+	if (url.pathname === "/api/upload" || url.pathname.startsWith("/api/upload/"))
+		return uploads(req, url, url.pathname.slice("/api/upload".length));
+	const key = url.searchParams.get("key") ?? "";
+
+	switch (`${req.method} ${url.pathname}`) {
+		case "POST /api/inbox": {
+			const id = randomId();
+			const expires = Date.now() + clampTtl(url.searchParams.get("ttl")) * 1000;
+			await env.BUCKET.put(INBOX + id, "", { customMetadata: { expires: String(expires) } });
+			return json({ id, url: `${url.origin}/r/${id}`, expires: new Date(expires).toISOString() });
+		}
+		case "DELETE /api/inbox": {
+			await env.BUCKET.delete(INBOX + (url.searchParams.get("id") ?? ""));
+			return json({ ok: true });
+		}
 		case "GET /api/files": {
+			const prefix = url.searchParams.get("prefix") ?? undefined;
 			const files = [];
 			let cursor: string | undefined;
 			do {
-				const page = await env.BUCKET.list({ cursor, include: ["customMetadata"] });
-				files.push(...page.objects.filter((o) => !isExpired(o)).map((o) => describe(req, o)));
+				const page = await env.BUCKET.list({ prefix, cursor, include: ["customMetadata"] });
+				const live = page.objects.filter((o) => !isExpired(o) && !isInboxMarker(o.key));
+				files.push(...live.map((o) => describe(req, o)));
 				cursor = page.truncated ? page.cursor : undefined;
 			} while (cursor);
 			return json(files);
@@ -114,7 +155,7 @@ async function api(req: Request, url: URL): Promise<Response> {
 
 async function download(req: Request, url: URL, ctx: ExecutionContext): Promise<Response> {
 	const parts = url.pathname.slice(1).split("/");
-	if (parts.length !== 2) return new Response("Not found", { status: 404 });
+	if (parts.length !== 2 || `${parts[0]}/` === INBOX) return new Response("Not found", { status: 404 });
 	const key = `${parts[0]}/${decodeURIComponent(parts[1])}`;
 
 	const obj =
@@ -151,6 +192,24 @@ async function download(req: Request, url: URL, ctx: ExecutionContext): Promise<
 	return new Response((obj as R2ObjectBody).body, { headers });
 }
 
+/** Public side of an inbox: GET /r/<id> serves the upload page, /r/<id>/upload* accepts files. */
+async function receive(req: Request, url: URL): Promise<Response> {
+	const m = /^\/r\/([\w-]+)(?:(\/upload)(\/part|\/complete|\/abort)?)?$/.exec(url.pathname);
+	if (!m) return new Response("Not found", { status: 404 });
+	const [, id, isUpload, sub = ""] = m;
+	const isPage = !isUpload;
+	const marker = await openInbox(id);
+	const html = (body: string, status = 200) =>
+		new Response(body, { status, headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-store" } });
+
+	if (isPage) {
+		if (req.method !== "GET" && req.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
+		return marker ? html(receivePage(id, expiresAt(marker))) : html(closedPage("This link has expired or been closed."), 410);
+	}
+	if (!marker) return err(410, "link expired or closed");
+	return uploads(req, url, sub, { id, expires: expiresAt(marker) });
+}
+
 async function sweep() {
 	let cursor: string | undefined;
 	do {
@@ -165,6 +224,7 @@ export default {
 	async fetch(req, _env, ctx) {
 		const url = new URL(req.url);
 		if (url.pathname.startsWith("/api/")) return api(req, url);
+		if (url.pathname.startsWith("/r/")) return receive(req, url);
 		if (req.method === "GET" || req.method === "HEAD") return download(req, url, ctx);
 		return new Response("Method not allowed", { status: 405 });
 	},

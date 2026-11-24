@@ -2,8 +2,11 @@
 // share — ephemeral file links on download.rishblob.com
 //   share <file> [-t 1h]   upload, print direct link (copied to clipboard)
 //   share plan [file.html] [-t 1h]  upload HTML to view in browser (stdin if no file)
+//   share receive [-t 1h] [-o dir]  print an upload link; files sent to it download here
 //   share ls               list live files
 //   share rm <url|key>...  delete files
+import { renderUnicodeCompact } from "uqr";
+
 const BASE = process.env.SHARE_URL ?? "https://download.rishblob.com";
 const PART = 50 * 1024 * 1024; // < 100 MB Worker request limit
 const SINGLE_MAX = 90 * 1024 * 1024;
@@ -75,6 +78,69 @@ async function upload(file: Blob, name: string, ttl: number, inline = false) {
 	return call<FileInfo>("POST", `/api/upload/complete?${mp}`, JSON.stringify({ parts }));
 }
 
+function copy(text: string) {
+	const clip = (mac ? [["pbcopy"]] : [["wl-copy"], ["xclip", "-selection", "clipboard"]]).find((c) => Bun.which(c[0]));
+	return !!clip && Bun.spawnSync(clip, { stdin: new Blob([text]) }).success;
+}
+
+/** Pull -t / -o style flags out of args. */
+function flag(args: string[], name: string) {
+	const i = args.indexOf(name);
+	return i < 0 ? undefined : (args.splice(i, 2)[1] ?? die(`${name} needs a value`));
+}
+
+/** First free path for `name` in `dir`: "a.txt", "a (1).txt", ... */
+async function freePath(dir: string, name: string) {
+	const dot = name.lastIndexOf(".");
+	const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+	for (let i = 0; ; i++) {
+		const p = `${dir}/${i ? `${stem} (${i})${ext}` : name}`;
+		if (!(await Bun.file(p).exists())) return p;
+	}
+}
+
+/** Open an inbox, show its link, and download each file sent to it until Ctrl-C or expiry. */
+async function receive(args: string[]) {
+	const ttl = parseTtl(flag(args, "-t") ?? "1h");
+	const dir = (flag(args, "-o") ?? ".").replace(/\/+$/, "") || "/";
+	if (args.length) die(`unexpected argument '${args[0]}'`);
+	if (!(await Bun.file(dir).stat().catch(() => null))?.isDirectory()) die(`not a directory: ${dir}`);
+
+	const inbox = await call<{ id: string; url: string; expires: string }>("POST", `/api/inbox?ttl=${ttl}`);
+	const close = () => fetch(`${BASE}/api/inbox?id=${inbox.id}`, { method: "DELETE", headers: auth }).catch(() => {});
+	console.log(inbox.url);
+	if (process.stdout.isTTY) {
+		console.error(renderUnicodeCompact(inbox.url, { border: 1 }));
+		const until = new Date(inbox.expires).toLocaleTimeString();
+		console.error(`open until ${until}${copy(inbox.url) ? " (copied)" : ""}; saving to ${dir}. Ctrl-C closes the link.`);
+	}
+	process.on("SIGINT", async () => {
+		await close();
+		process.exit(0);
+	});
+
+	const seen = new Set<string>();
+	const prefix = encodeURIComponent(`${inbox.id}.`);
+	while (Date.now() < Date.parse(inbox.expires)) {
+		const files = await call<FileInfo[]>("GET", `/api/files?prefix=${prefix}`).catch(() => [] as FileInfo[]);
+		for (const f of files.filter((f) => !seen.has(f.key))) {
+			seen.add(f.key);
+			const res = await fetch(f.url);
+			if (!res.ok) {
+				console.error(`share: failed to fetch ${f.url} (${res.status})`);
+				continue;
+			}
+			const path = await freePath(dir, f.key.split("/")[1]);
+			await Bun.write(path, res);
+			await call("DELETE", `/api/files?key=${encodeURIComponent(f.key)}`);
+			console.log(`received ${path} (${human(f.size)})`);
+		}
+		await Bun.sleep(2000);
+	}
+	await close();
+	console.error("link expired");
+}
+
 const keyOf = (s: string) => {
 	if (!s.startsWith("http")) return s;
 	const [id, name] = new URL(s).pathname.slice(1).split("/");
@@ -86,7 +152,12 @@ switch (cmd) {
 	case undefined:
 	case "-h":
 	case "--help":
-		console.log("usage: share <file> [-t 30m|1h|2d]  |  share plan [file.html] [-t ...]  |  share ls  |  share rm <url|key>...");
+		console.log(
+			"usage: share <file> [-t 30m|1h|2d]  |  share plan [file.html] [-t ...]  |  share receive [-t ...] [-o dir]  |  share ls  |  share rm <url|key>...",
+		);
+		break;
+	case "receive":
+		await receive(rest);
 		break;
 	case "ls": {
 		const files = await call<FileInfo[]>("GET", "/api/files");
@@ -104,8 +175,8 @@ switch (cmd) {
 	default: {
 		const plan = cmd === "plan";
 		const args = plan ? rest : [cmd, ...rest];
-		const t = args.indexOf("-t");
-		const ttl = t >= 0 ? parseTtl(args.splice(t, 2)[1] ?? die("-t needs a value")) : 3600;
+		const t = flag(args, "-t");
+		const ttl = t ? parseTtl(t) : 3600;
 		if (args.length > 1 || (!plan && !args.length)) die("one file at a time (zip folders first)");
 		let file: Blob, name: string;
 		if (plan && !args.length) {
@@ -121,8 +192,7 @@ switch (cmd) {
 		const f = await upload(file, name, ttl, plan);
 		console.log(f.url);
 		if (process.stdout.isTTY) {
-			const clip = (mac ? [["pbcopy"]] : [["wl-copy"], ["xclip", "-selection", "clipboard"]]).find((c) => Bun.which(c[0]));
-			const copied = clip && Bun.spawnSync(clip, { stdin: new Blob([f.url]) }).success;
+			const copied = copy(f.url);
 			console.error(`${human(f.size)}, expires ${new Date(f.expires).toLocaleTimeString()}${copied ? " (copied)" : ""}`);
 		}
 	}
