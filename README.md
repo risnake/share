@@ -1,6 +1,6 @@
 # share
 
-Expiring file links from your terminal, for you and your coding agents. A Bun CLI and a Cloudflare Worker on R2 that you host yourself. See it run at <https://download.rishblob.com>.
+Expiring file links from your terminal, for you and your coding agents. A Bun CLI and a Cloudflare Worker on R2 that you host yourself. See it run at <https://share.rishblob.com>.
 
 ## Use
 
