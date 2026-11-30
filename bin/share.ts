@@ -1,13 +1,14 @@
 #!/usr/bin/env bun
-// share — ephemeral file links on download.rishblob.com
+// share — ephemeral file links on the deployment in ../config.ts ($SHARE_URL overrides)
 //   share <file> [-t 1h]   upload, print direct link (copied to clipboard)
 //   share plan [file.html] [-t 1h]  upload HTML to view in browser (stdin if no file)
 //   share receive [-t 1h] [-o dir]  print an upload link; files sent to it download here
 //   share ls               list live files
 //   share rm <url|key>...  delete files
 import { renderUnicodeCompact } from "uqr";
+import { DOMAIN } from "../config.ts";
 
-const BASE = process.env.SHARE_URL ?? "https://download.rishblob.com";
+const BASE = process.env.SHARE_URL ?? `https://${DOMAIN}`;
 const PART = 50 * 1024 * 1024; // < 100 MB Worker request limit
 const SINGLE_MAX = 90 * 1024 * 1024;
 const CONCURRENCY = 6;
@@ -109,8 +110,9 @@ async function receive(args: string[]) {
 	const inbox = await call<{ id: string; url: string; expires: string }>("POST", `/api/inbox?ttl=${ttl}`);
 	const close = () => fetch(`${BASE}/api/inbox?id=${inbox.id}`, { method: "DELETE", headers: auth }).catch(() => {});
 	console.log(inbox.url);
+	// The QR prints even without a TTY, so an agent's captured output still carries it.
+	console.error(renderUnicodeCompact(inbox.url, { border: 1 }));
 	if (process.stdout.isTTY) {
-		console.error(renderUnicodeCompact(inbox.url, { border: 1 }));
 		const until = new Date(inbox.expires).toLocaleTimeString();
 		console.error(`open until ${until}${copy(inbox.url) ? " (copied)" : ""}; saving to ${dir}. Ctrl-C closes the link.`);
 	}

@@ -17,6 +17,7 @@
 	"include": [
 		"src",
 		"cloudflare.config.ts",
+		"config.ts",
 		".cloudflare/types"
 	]
 }

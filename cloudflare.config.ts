@@ -1,4 +1,5 @@
 import { bindings, defineConfig, triggers } from "cf/config";
+import { DOMAIN } from "./config.ts";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 export default defineConfig({
@@ -6,7 +7,7 @@ export default defineConfig({
 		name: "download",
 		compatibilityDate: "2026-11-04",
 		entrypoint,
-		domains: ["download.rishblob.com"],
+		domains: [DOMAIN],
 		workersDev: false,
 		env: {
 			BUCKET: bindings.r2({ name: "download-files" }),
