@@ -1,6 +1,6 @@
 import { encode } from "uqr";
 
-const REPO_URL = "https://github.com/risnake/download";
+const REPO_URL = "https://github.com/risnake/share";
 /** The demo shows a visitor's own deployment, not this one. Its QR encodes the repo, since the demo domain is not ours. */
 const DEMO_ORIGIN = "https://share.yourdomain.com";
 
