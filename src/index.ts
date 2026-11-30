@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { homePage } from "./home-page.ts";
 import { closedPage, receivePage } from "./receive-page.ts";
 
 const DEFAULT_TTL = 3600; // seconds
@@ -244,6 +245,11 @@ async function sweep() {
 export default {
 	async fetch(req, _env, ctx) {
 		const url = new URL(req.url);
+		if (url.pathname === "/" && (req.method === "GET" || req.method === "HEAD")) {
+			return new Response(req.method === "HEAD" ? null : homePage(), {
+				headers: { "content-type": "text/html;charset=utf-8", "cache-control": "public, max-age=300" },
+			});
+		}
 		if (url.pathname.startsWith("/api/")) return api(req, url);
 		if (url.pathname.startsWith("/r/")) return receive(req, url);
 		if (req.method === "GET" || req.method === "HEAD") return download(req, url, ctx);
